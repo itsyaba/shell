@@ -193,7 +193,7 @@ PageBase {
 
                         StyledText {
                             Layout.fillWidth: true
-                            text: client.modelData.ip || client.modelData.mac
+                            text: client.modelData.hostname || client.modelData.ip || client.modelData.mac
                             font: Tokens.font.body.medium
                             elide: Text.ElideRight
                         }

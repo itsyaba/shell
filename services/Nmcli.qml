@@ -43,14 +43,23 @@ Singleton {
 
     // Hotspot (the wifi device running as an access point)
     readonly property string hotspotConnectionName: "Hotspot"
-    readonly property bool hotspotActive: wirelessInterfaces.some(i => i.connection === hotspotConnectionName && isConnectedState(i.state))
+    readonly property bool hotspotActive: nmHotspotActive || sharedHotspotActive
     property bool hotspotBusy: false
     property bool hotspotProfileExists: false
     property string hotspotSsid: ""
     property string hotspotPassword: ""
     // "bg" = 2.4 GHz, "a" = 5 GHz
     property string hotspotBand: "bg"
-    readonly property string hotspotInterface: wirelessInterfaces.find(i => i.connection === hotspotConnectionName)?.device ?? ""
+    // Shared mode: create_ap (linux-wifi-hotspot) runs the AP on a virtual interface next to the
+    // current Wi-Fi connection, so it isn't dropped. NetworkManager can't do this itself.
+    property bool createApAvailable: false
+    property string sharedHotspotPid: ""
+    property string sharedHotspotIface: ""
+    property string sharedHotspotConfDir: ""
+    readonly property bool sharedHotspotActive: sharedHotspotPid.length > 0
+    readonly property bool canShareWifi: createApAvailable && !activeEthernet && wirelessInterfaces.some(i => isConnectedState(i.state) && i.connection !== hotspotConnectionName)
+    readonly property bool nmHotspotActive: wirelessInterfaces.some(i => i.connection === hotspotConnectionName && isConnectedState(i.state))
+    readonly property string hotspotInterface: sharedHotspotActive ? sharedHotspotIface : wirelessInterfaces.find(i => i.connection === hotspotConnectionName)?.device ?? ""
     readonly property list<HotspotClient> hotspotClients: []
 
     readonly property alias connectionCheckTimer: connectionCheckTimer
@@ -1025,6 +1034,11 @@ Singleton {
 
         root.hotspotBusy = true;
 
+        if (root.canShareWifi) {
+            startSharedHotspot(ssid, password, band, done);
+            return;
+        }
+
         // Reuse the existing profile if nothing changed
         if (root.hotspotProfileExists && ssid === root.hotspotSsid && password === root.hotspotPassword && band === root.hotspotBand) {
             activateConnection(root.hotspotConnectionName, done);
@@ -1044,8 +1058,51 @@ Singleton {
         });
     }
 
+    function startSharedHotspot(ssid: string, password: string, band: string, callback: var): void {
+        const iface = root.wirelessInterfaces.find(i => isConnectedState(i.state))?.device ?? "";
+
+        // Keep the config in the NetworkManager profile so both modes share it
+        saveHotspotProfile(ssid, password, band, () => {
+            sharedHotspotProc.callback = callback;
+            sharedHotspotProc.errorLines = [];
+            sharedHotspotProc.started = false;
+            // The AP follows the Wi-Fi connection's channel, so no band/channel here
+            sharedHotspotProc.command = ["pkexec", "create_ap", iface, iface, ssid, password];
+            sharedHotspotProc.running = true;
+        });
+    }
+
+    function saveHotspotProfile(ssid: string, password: string, band: string, callback: var): void {
+        if (root.hotspotProfileExists && ssid === root.hotspotSsid && password === root.hotspotPassword && band === root.hotspotBand) {
+            callback();
+            return;
+        }
+
+        checkAndDeleteConnection(root.hotspotConnectionName, () => {
+            const cmd = [root.nmcliCommandConnection, "add", root.connectionParamType, root.deviceTypeWifi, root.connectionParamConName, root.hotspotConnectionName, root.connectionParamIfname, "*", root.connectionParamSsid, ssid, "802-11-wireless.mode", "ap", "802-11-wireless.band", band, "ipv4.method", "shared", "connection.autoconnect", "no", root.securityKeyMgmt, root.keyMgmtWpaPsk, "802-11-wireless-security.proto", "rsn", "802-11-wireless-security.pairwise", "ccmp", "802-11-wireless-security.group", "ccmp", root.securityPsk, password];
+            if (band === "bg")
+                cmd.push("802-11-wireless.channel", "6");
+            executeCommand(cmd, () => {
+                root.hotspotProfileExists = true;
+                callback();
+            });
+        });
+    }
+
+    function refreshSharedHotspot(): void {
+        sharedStatusProc.running = true;
+    }
+
     function stopHotspot(callback: var): void {
         root.hotspotBusy = true;
+
+        if (root.sharedHotspotActive) {
+            stopSharedProc.callback = callback;
+            stopSharedProc.command = ["pkexec", "create_ap", "--stop", root.sharedHotspotPid];
+            stopSharedProc.running = true;
+            return;
+        }
+
         executeCommand([root.nmcliCommandConnection, "down", root.hotspotConnectionName], result => {
             root.hotspotBusy = false;
             root.getWirelessInterfaces(() => {});
@@ -1062,7 +1119,15 @@ Singleton {
     }
 
     function parseHotspotClients(output: string): void {
-        const [stationPart, neighPart] = output.split("\n---\n");
+        const [stationPart, neighPart, leasesPart] = output.split("\n---\n");
+
+        // dnsmasq leases (shared mode only): "<expiry> <mac> <ip> <hostname> <client id>"
+        const hostnames = {};
+        for (const line of (leasesPart ?? "").split("\n")) {
+            const parts = line.split(" ");
+            if (parts.length >= 4 && parts[3] !== "*")
+                hostnames[parts[1].toLowerCase()] = parts[3];
+        }
 
         const ips = {};
         for (const line of (neighPart ?? "").split("\n")) {
@@ -1115,6 +1180,7 @@ Singleton {
 
         for (const station of stations) {
             station.ip = ips[station.mac] ?? "";
+            station.hostname = hostnames[station.mac] ?? "";
             station.time = now;
 
             const existing = rClients.find(c => c.mac === station.mac);
@@ -1876,7 +1942,11 @@ Singleton {
         repeat: true
         triggeredOnStart: true
         interval: 2000
-        onTriggered: hotspotClientsProc.running = true
+        onTriggered: {
+            hotspotClientsProc.running = true;
+            if (root.sharedHotspotActive && !sharedHotspotProc.running)
+                root.refreshSharedHotspot();
+        }
         onRunningChanged: {
             if (running)
                 return;
@@ -1888,9 +1958,135 @@ Singleton {
     }
 
     Process {
+        id: createApCheckProc
+
+        running: true
+        command: ["sh", "-c", "command -v create_ap"]
+        onExited: code => {
+            root.createApAvailable = code === 0;
+            if (root.createApAvailable)
+                root.refreshSharedHotspot();
+        }
+    }
+
+    // Finds a running create_ap instance (also one started before a shell restart). Its config
+    // dir is world-readable: /tmp/create_ap.<iface>.conf.XXXX/{pid,wifi_iface}, where wifi_iface
+    // is the AP (virtual) interface and only exists once it has been set up
+    Process {
+        id: sharedStatusProc
+
+        command: ["sh", "-c", "for d in /tmp/create_ap.*.conf.*; do [ -r \"$d/pid\" ] && [ -r \"$d/wifi_iface\" ] || continue; p=$(cat \"$d/pid\"); [ -d \"/proc/$p\" ] && echo \"$p $(cat \"$d/wifi_iface\") $d\" && break; done"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                const [pid, iface, dir] = text.trim().split(" ");
+                const found = !!pid && !!iface && !!dir;
+                root.sharedHotspotPid = found ? pid : "";
+                root.sharedHotspotIface = found ? iface : "";
+                root.sharedHotspotConfDir = found ? dir : "";
+            }
+        }
+    }
+
+    Process {
+        id: sharedHotspotProc
+
+        property var callback: null
+        property var errorLines: []
+        property bool started: false
+
+        function finish(result: var): void {
+            const cb = callback;
+            callback = null;
+            root.hotspotBusy = false;
+            cb?.(result);
+        }
+
+        environment: ({
+                LANG: "C.UTF-8",
+                LC_ALL: "C.UTF-8",
+                LANGUAGE: "C.UTF-8"
+            })
+        stdout: SplitParser {
+            onRead: line => {
+                if (line.includes("AP-ENABLED") && !sharedHotspotProc.started) {
+                    sharedHotspotProc.started = true;
+                    sharedStatusDelay.restart();
+                    sharedHotspotProc.finish({
+                        success: true,
+                        output: line,
+                        error: "",
+                        exitCode: 0
+                    });
+                }
+            }
+        }
+        stderr: SplitParser {
+            onRead: line => {
+                // Collect "ERROR: ..." and its indented continuation lines
+                if (line.startsWith("ERROR:") || (sharedHotspotProc.errorLines.length > 0 && line.startsWith(" ")))
+                    sharedHotspotProc.errorLines.push(line.replace(/^ERROR:\s*/, "").trim());
+            }
+        }
+        onExited: code => {
+            root.refreshSharedHotspot();
+            if (started)
+                return;
+
+            const error = errorLines.join(" ");
+            const channel = error.match(/can not transmit to channel (\d+)/)?.[1];
+            let message;
+            if (channel)
+                // The AP has to use the Wi-Fi connection's channel
+                // TRANSLATORS: %1 = wifi channel number
+                message = Tr.tr("Your Wi-Fi is on channel %1, which your adapter can't host a hotspot on. Connect to a network on channel 1-11 and try again.").arg(channel);
+            else if (error.length > 0)
+                message = error;
+            else if (code === 126 || code === 127)
+                // pkexec: authorisation dismissed/denied
+                message = Tr.tr("Authorisation was cancelled");
+            else
+                message = Tr.tr("create_ap exited unexpectedly");
+
+            finish({
+                success: false,
+                output: "",
+                error: message,
+                exitCode: code
+            });
+        }
+    }
+
+    Process {
+        id: stopSharedProc
+
+        property var callback: null
+
+        onExited: code => {
+            // create_ap cleans up asynchronously after the stop signal
+            sharedStatusDelay.restart();
+            root.hotspotBusy = false;
+            const cb = callback;
+            callback = null;
+            cb?.({
+                success: code === 0,
+                output: "",
+                error: "",
+                exitCode: code
+            });
+        }
+    }
+
+    Timer {
+        id: sharedStatusDelay
+
+        interval: 2000
+        onTriggered: root.refreshSharedHotspot()
+    }
+
+    Process {
         id: hotspotClientsProc
 
-        command: ["sh", "-c", "iw dev \"$1\" station dump; echo ---; ip -4 neigh show dev \"$1\"", "sh", root.hotspotInterface]
+        command: ["sh", "-c", "iw dev \"$1\" station dump; echo ---; ip -4 neigh show dev \"$1\"; echo ---; [ -n \"$2\" ] && cat \"$2/dnsmasq.leases\" 2>/dev/null", "sh", root.hotspotInterface, root.sharedHotspotConfDir]
         environment: ({
                 LANG: "C.UTF-8",
                 LC_ALL: "C.UTF-8",
@@ -2024,6 +2220,7 @@ Singleton {
         required property var lastIpcObject
         readonly property string mac: lastIpcObject.mac
         readonly property string ip: lastIpcObject.ip
+        readonly property string hostname: lastIpcObject.hostname
         readonly property int signal: lastIpcObject.signal
         // Rough 0-100 strength from dBm (-100 = 0, -50 = 100)
         readonly property int strength: Math.max(0, Math.min(100, 2 * (signal + 100)))

@@ -67,7 +67,7 @@ PageBase {
         StyledText {
             Layout.fillWidth: true
             Layout.leftMargin: Tokens.padding.extraSmall
-            text: Tr.tr("Other devices can connect to this hotspot. Your Wi-Fi adapter is used for the hotspot, so you will be disconnected from your current Wi-Fi network while it is on.")
+            text: Nmcli.canShareWifi || Nmcli.sharedHotspotActive ? Tr.tr("Other devices can connect to this hotspot and share your Wi-Fi connection. It uses the same channel as your Wi-Fi network.") : Tr.tr("Other devices can connect to this hotspot. Your Wi-Fi adapter is used for the hotspot, so you will be disconnected from your current Wi-Fi network while it is on.")
             color: Colours.palette.m3onSurfaceVariant
             font: Tokens.font.body.small
             wrapMode: Text.WordWrap
@@ -107,6 +107,8 @@ PageBase {
         SelectRow {
             id: bandSelect
 
+            // In shared mode the band follows the Wi-Fi connection
+            visible: !Nmcli.canShareWifi && !Nmcli.sharedHotspotActive
             first: true
             last: true
             label: Tr.tr("Band")
