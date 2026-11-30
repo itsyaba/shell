@@ -8,6 +8,7 @@ import Caelestia.I18n
 import qs.components
 import qs.components.controls
 import qs.services
+import qs.utils
 import qs.modules.nexus.common
 
 PageBase {
@@ -111,6 +112,133 @@ PageBase {
             text: Tr.tr("Add network")
             disabled: !Nmcli.wifiEnabled
             onClicked: root.nState.openSubPage(2) // Add network sub-page
+        }
+
+        // ---- Hotspot ---------------------------------------------------------
+        ToggleRow {
+            id: hotspotToggle
+
+            Layout.topMargin: Tokens.spacing.large
+            first: true
+            text: Tr.tr("Hotspot")
+            // TRANSLATORS: %1 = hotspot network name
+            subtext: Nmcli.hotspotActive ? Tr.tr("Sharing as %1").arg(Nmcli.hotspotSsid) : Tr.tr("Share your connection with other devices")
+            font: Tokens.font.body.medium
+            horizontalPadding: Tokens.padding.largeIncreased
+            checked: Nmcli.hotspotActive
+            disabled: Nmcli.hotspotBusy || !Nmcli.wifiEnabled || Nmcli.wirelessInterfaces.length === 0
+            onToggled: {
+                // Needs a valid password first, so send the user to the settings page
+                if (checked && !Nmcli.hotspotActive && Nmcli.hotspotPassword.length < 8) {
+                    checked = Qt.binding(() => Nmcli.hotspotActive);
+                    root.nState.openSubPage(7); // Hotspot sub-page
+                    return;
+                }
+                Nmcli.toggleHotspot(() => {
+                    checked = Qt.binding(() => Nmcli.hotspotActive);
+                });
+            }
+        }
+
+        // Connected devices, only while the hotspot is on
+        ItemList {
+            id: clientList
+
+            visible: Nmcli.hotspotActive
+            showList: true
+            placeholderIcon: "devices"
+            placeholderText: Tr.tr("No devices connected")
+
+            model: ScriptModel {
+                values: [...Nmcli.hotspotClients]
+            }
+
+            delegate: Item {
+                id: client
+
+                required property var modelData
+
+                anchors.left: clientList.list.contentItem.left
+                anchors.right: clientList.list.contentItem.right
+                implicitHeight: clientLayout.implicitHeight + clientLayout.anchors.margins * 2
+
+                RowLayout {
+                    id: clientLayout
+
+                    anchors.fill: parent
+                    anchors.margins: Tokens.padding.medium
+                    anchors.leftMargin: Tokens.padding.largeIncreased
+                    anchors.rightMargin: Tokens.padding.largeIncreased
+                    spacing: Tokens.spacing.medium
+
+                    StyledRect {
+                        implicitWidth: implicitHeight
+                        implicitHeight: clientIcon.implicitHeight + Tokens.padding.small * 2
+                        radius: Tokens.rounding.full
+                        color: Colours.palette.m3secondaryContainer
+
+                        MaterialIcon {
+                            id: clientIcon
+
+                            anchors.centerIn: parent
+                            text: Icons.getNetworkIcon(client.modelData.strength)
+                            color: Colours.palette.m3onSecondaryContainer
+                            fontStyle: Tokens.font.icon.medium
+                        }
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 0
+
+                        StyledText {
+                            Layout.fillWidth: true
+                            text: client.modelData.ip || client.modelData.mac
+                            font: Tokens.font.body.medium
+                            elide: Text.ElideRight
+                        }
+
+                        StyledText {
+                            Layout.fillWidth: true
+                            text: {
+                                const mins = Math.floor(client.modelData.connectedTime / 60);
+                                // TRANSLATORS: %1 = connected duration, %2 = downloaded amount, %3 = uploaded amount
+                                return Tr.tr("%1 · ↓ %2 · ↑ %3").arg(mins < 60 ? Tr.tr("%1 min").arg(mins) : Tr.tr("%1 h %2 min").arg(Math.floor(mins / 60)).arg(mins % 60)).arg(Units.formatBytes(client.modelData.downloadBytes)).arg(Units.formatBytes(client.modelData.uploadBytes));
+                            }
+                            color: Colours.palette.m3outline
+                            font: Tokens.font.label.small
+                            elide: Text.ElideRight
+                        }
+                    }
+
+                    ColumnLayout {
+                        spacing: 0
+
+                        StyledText {
+                            Layout.alignment: Qt.AlignRight
+                            text: "↓ " + Units.formatBytes(client.modelData.downloadRate, true)
+                            color: Colours.palette.m3onSurfaceVariant
+                            font: Tokens.font.label.small
+                        }
+
+                        StyledText {
+                            Layout.alignment: Qt.AlignRight
+                            text: "↑ " + Units.formatBytes(client.modelData.uploadRate, true)
+                            color: Colours.palette.m3outline
+                            font: Tokens.font.label.small
+                        }
+                    }
+                }
+            }
+        }
+
+        RowButton {
+            last: true
+            icon: "wifi_tethering"
+            text: Tr.tr("Hotspot settings")
+            trailingIcon: "chevron_right"
+            disabled: !Nmcli.wifiEnabled || Nmcli.wirelessInterfaces.length === 0
+            onClicked: root.nState.openSubPage(7) // Hotspot sub-page
         }
 
         // ---- VPN -------------------------------------------------------------

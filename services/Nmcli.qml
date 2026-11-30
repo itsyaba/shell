@@ -41,6 +41,18 @@ Singleton {
     readonly property bool hasAvailableEthernet: ethernetDevices.some(d => d.state !== "unavailable")
     property list<var> activeProcesses: []
 
+    // Hotspot (the wifi device running as an access point)
+    readonly property string hotspotConnectionName: "Hotspot"
+    readonly property bool hotspotActive: wirelessInterfaces.some(i => i.connection === hotspotConnectionName && isConnectedState(i.state))
+    property bool hotspotBusy: false
+    property bool hotspotProfileExists: false
+    property string hotspotSsid: ""
+    property string hotspotPassword: ""
+    // "bg" = 2.4 GHz, "a" = 5 GHz
+    property string hotspotBand: "bg"
+    readonly property string hotspotInterface: wirelessInterfaces.find(i => i.connection === hotspotConnectionName)?.device ?? ""
+    readonly property list<HotspotClient> hotspotClients: []
+
     readonly property alias connectionCheckTimer: connectionCheckTimer
     readonly property alias immediateCheckTimer: immediateCheckTimer
 
@@ -552,7 +564,7 @@ Singleton {
                 const type = parts[1];
                 connections.push(name);
 
-                if (type === root.connectionTypeWireless) {
+                if (type === root.connectionTypeWireless && name !== root.hotspotConnectionName) {
                     wifiConnections.push(name);
                 }
             }
@@ -961,6 +973,166 @@ Singleton {
         });
     }
 
+    function loadHotspotConfig(callback: var): void {
+        executeCommand(["-s", "-g", "802-11-wireless.ssid,802-11-wireless-security.psk,802-11-wireless.band", root.nmcliCommandConnection, "show", root.hotspotConnectionName], result => {
+            root.hotspotProfileExists = result.success;
+
+            if (result.success) {
+                const unescape = v => (v ?? "").replace(/\\:/g, ":").replace(/\\\\/g, "\\");
+                const [ssid, psk, band] = result.output.split("\n");
+                root.hotspotSsid = unescape(ssid);
+                root.hotspotPassword = unescape(psk);
+                root.hotspotBand = band === "a" ? "a" : "bg";
+                if (callback)
+                    callback();
+                return;
+            }
+
+            // No profile yet, default the name to the hostname and generate a password
+            if (root.hotspotPassword.length === 0)
+                root.hotspotPassword = generateHotspotPassword();
+            executeCommand(["general", "hostname"], hostResult => {
+                if (hostResult.success && root.hotspotSsid.length === 0)
+                    root.hotspotSsid = hostResult.output.trim();
+                if (callback)
+                    callback();
+            });
+        });
+    }
+
+    function generateHotspotPassword(): string {
+        // No lookalike characters (0/O, 1/l/I) so it's easy to type on a phone
+        const chars = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        let password = "";
+        for (let i = 0; i < 12; i++)
+            password += chars[Math.floor(Math.random() * chars.length)];
+        return password;
+    }
+
+    function startHotspot(ssid: string, password: string, band: string, callback: var): void {
+        const done = result => {
+            root.hotspotBusy = false;
+            if (result.success) {
+                root.hotspotProfileExists = true;
+                root.hotspotSsid = ssid;
+                root.hotspotPassword = password;
+                root.hotspotBand = band;
+            }
+            root.getWirelessInterfaces(() => {});
+            if (callback)
+                callback(result);
+        };
+
+        root.hotspotBusy = true;
+
+        // Reuse the existing profile if nothing changed
+        if (root.hotspotProfileExists && ssid === root.hotspotSsid && password === root.hotspotPassword && band === root.hotspotBand) {
+            activateConnection(root.hotspotConnectionName, done);
+            return;
+        }
+
+        checkAndDeleteConnection(root.hotspotConnectionName, () => {
+            const cmd = [root.nmcliCommandDevice, root.nmcliCommandWifi, "hotspot", root.connectionParamConName, root.hotspotConnectionName, root.connectionParamSsid, ssid, root.connectionParamPassword, password, "band", band];
+            // Left on auto, NetworkManager can pick channels 12/13 which many adapters (e.g. Intel)
+            // can't transmit on, so the AP fails to start. Channel 6 is allowed everywhere.
+            if (band === "bg")
+                cmd.push("channel", "6");
+            const iface = root.wirelessInterfaces[0]?.device ?? "";
+            if (iface.length > 0)
+                cmd.push(root.connectionParamIfname, iface);
+            executeCommand(cmd, done);
+        });
+    }
+
+    function stopHotspot(callback: var): void {
+        root.hotspotBusy = true;
+        executeCommand([root.nmcliCommandConnection, "down", root.hotspotConnectionName], result => {
+            root.hotspotBusy = false;
+            root.getWirelessInterfaces(() => {});
+            if (callback)
+                callback(result);
+        });
+    }
+
+    function toggleHotspot(callback: var): void {
+        if (root.hotspotActive)
+            stopHotspot(callback);
+        else
+            startHotspot(root.hotspotSsid, root.hotspotPassword, root.hotspotBand, callback);
+    }
+
+    function parseHotspotClients(output: string): void {
+        const [stationPart, neighPart] = output.split("\n---\n");
+
+        const ips = {};
+        for (const line of (neighPart ?? "").split("\n")) {
+            const match = line.match(/^(\S+) .*lladdr (\S+)/);
+            if (match)
+                ips[match[2].toLowerCase()] = match[1];
+        }
+
+        const stations = [];
+        let current = null;
+        for (const line of (stationPart ?? "").split("\n")) {
+            const station = line.match(/^Station (\S+)/);
+            if (station) {
+                current = {
+                    mac: station[1].toLowerCase(),
+                    rxBytes: 0,
+                    txBytes: 0,
+                    signal: 0,
+                    connectedTime: 0
+                };
+                stations.push(current);
+                continue;
+            }
+
+            const field = current ? line.trim().match(/^([^:]+):\s*(-?\d+)/) : null;
+            if (!field)
+                continue;
+
+            const value = parseInt(field[2], 10);
+            if (field[1] === "rx bytes")
+                current.rxBytes = value;
+            else if (field[1] === "tx bytes")
+                current.txBytes = value;
+            else if (field[1] === "signal")
+                current.signal = value;
+            else if (field[1] === "connected time")
+                current.connectedTime = value;
+        }
+
+        const now = Date.now();
+        const rClients = root.hotspotClients;
+
+        for (let i = rClients.length - 1; i >= 0; i--) {
+            if (!stations.some(s => s.mac === rClients[i].mac)) {
+                const client = rClients[i];
+                rClients.splice(i, 1);
+                client.destroy();
+            }
+        }
+
+        for (const station of stations) {
+            station.ip = ips[station.mac] ?? "";
+            station.time = now;
+
+            const existing = rClients.find(c => c.mac === station.mac);
+            const prev = existing?.lastIpcObject;
+            const elapsed = prev ? (now - prev.time) / 1000 : 0;
+            // From the hotspot's side tx is sent to the device (its download) and rx is its upload
+            station.downloadRate = elapsed > 0 ? Math.max(0, (station.txBytes - prev.txBytes) / elapsed) : 0;
+            station.uploadRate = elapsed > 0 ? Math.max(0, (station.rxBytes - prev.rxBytes) / elapsed) : 0;
+
+            if (existing)
+                existing.lastIpcObject = station;
+            else
+                rClients.push(hotspotClientComp.createObject(root, {
+                    lastIpcObject: station
+                }));
+        }
+    }
+
     function findNetwork(ssid: string): var {
         return networks.find(n => n.ssid === ssid) ?? null;
     }
@@ -973,7 +1145,7 @@ Singleton {
                 return;
             }
 
-            const allNetworks = parseNetworkOutput(result.output);
+            const allNetworks = parseNetworkOutput(result.output).filter(n => !(root.hotspotActive && n.active && n.ssid === root.hotspotSsid));
             const networks = deduplicateNetworks(allNetworks);
             const rNetworks = root.networks;
 
@@ -1431,6 +1603,8 @@ Singleton {
         getNetworks(() => {});
         loadSavedConnections(() => {});
         getEthernetInterfaces(() => {});
+        getWirelessInterfaces(() => {});
+        loadHotspotConfig(() => {});
 
         Qt.callLater(() => {
             if (root.wirelessInterfaces.length > 0) {
@@ -1463,6 +1637,12 @@ Singleton {
         id: apComp
 
         AccessPoint {}
+    }
+
+    Component {
+        id: hotspotClientComp
+
+        HotspotClient {}
     }
 
     Component {
@@ -1691,6 +1871,36 @@ Singleton {
         }
     }
 
+    Timer {
+        running: root.hotspotActive && root.hotspotInterface.length > 0
+        repeat: true
+        triggeredOnStart: true
+        interval: 2000
+        onTriggered: hotspotClientsProc.running = true
+        onRunningChanged: {
+            if (running)
+                return;
+            const clients = root.hotspotClients.slice();
+            root.hotspotClients.length = 0;
+            for (const client of clients)
+                client.destroy();
+        }
+    }
+
+    Process {
+        id: hotspotClientsProc
+
+        command: ["sh", "-c", "iw dev \"$1\" station dump; echo ---; ip -4 neigh show dev \"$1\"", "sh", root.hotspotInterface]
+        environment: ({
+                LANG: "C.UTF-8",
+                LC_ALL: "C.UTF-8",
+                LANGUAGE: "C.UTF-8"
+            })
+        stdout: StdioCollector {
+            onStreamFinished: root.parseHotspotClients(text)
+        }
+    }
+
     Process {
         id: rescanProc
 
@@ -1808,6 +2018,20 @@ Singleton {
         readonly property bool active: lastIpcObject.active
         readonly property string security: lastIpcObject.security
         readonly property bool isSecure: security.length > 0
+    }
+
+    component HotspotClient: QtObject {
+        required property var lastIpcObject
+        readonly property string mac: lastIpcObject.mac
+        readonly property string ip: lastIpcObject.ip
+        readonly property int signal: lastIpcObject.signal
+        // Rough 0-100 strength from dBm (-100 = 0, -50 = 100)
+        readonly property int strength: Math.max(0, Math.min(100, 2 * (signal + 100)))
+        readonly property int connectedTime: lastIpcObject.connectedTime
+        readonly property real downloadBytes: lastIpcObject.txBytes
+        readonly property real uploadBytes: lastIpcObject.rxBytes
+        readonly property real downloadRate: lastIpcObject.downloadRate
+        readonly property real uploadRate: lastIpcObject.uploadRate
     }
 
     component EthernetDevice: QtObject {
